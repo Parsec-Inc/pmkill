@@ -1,6 +1,6 @@
 [package]
 name = "pmkill"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 description = "Mostra quem está usando RAM e swap, agrupado por aplicação, e encerra vários de uma vez"
 
