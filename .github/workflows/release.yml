@@ -1,0 +1,153 @@
+name: Release
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      increment:
+        description: Version increment
+        required: true
+        type: choice
+        options: [PATCH, MINOR, MAJOR]
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  BASE_SHA: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
+
+jobs:
+  tests:
+    if: (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || github.event.pull_request.merged
+    uses: ./.github/workflows/tests.yml
+
+  version:
+    if: (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || github.event.pull_request.merged
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      released: ${{ steps.bump.outputs.released }}
+      version: ${{ steps.bump.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.BASE_SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@v10.3.2
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Bump version
+        id: bump
+        env:
+          INCREMENT: ${{ inputs.increment }}
+        run: |
+          set +e
+          uvx --from commitizen cz bump --yes ${INCREMENT:+--increment "$INCREMENT"}
+          status=$?
+          set -e
+          if [ "$status" -eq 21 ]; then
+            echo "released=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          [ "$status" -eq 0 ] || exit "$status"
+          version="$(git describe --tags --exact-match HEAD)"
+          uvx --from commitizen cz changelog "$version" --dry-run > release-notes.md
+          git bundle create bump.bundle "$BASE_SHA..refs/tags/$version"
+          {
+            echo "released=true"
+            echo "version=$version"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7
+        if: steps.bump.outputs.released == 'true'
+        with:
+          name: bump
+          path: bump.bundle
+
+      - uses: actions/upload-artifact@v7
+        if: steps.bump.outputs.released == 'true'
+        with:
+          name: notes
+          path: release-notes.md
+
+  linux:
+    needs: version
+    if: needs.version.outputs.released == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.BASE_SHA }}
+          persist-credentials: false
+
+      - uses: ./.github/actions/release-checkout
+        with:
+          version: ${{ needs.version.outputs.version }}
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q musl-tools
+          rustup show active-toolchain
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: |
+          cargo build --locked --release --target x86_64-unknown-linux-musl
+          mkdir -p dist
+          cp target/x86_64-unknown-linux-musl/release/pmkill dist/pmkill-x86_64-linux
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: dist/pmkill-*
+
+  release:
+    needs: [version, tests, linux]
+    if: ${{ !cancelled() && needs.tests.result == 'success' && needs.linux.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.BASE_SHA }}
+
+      - uses: ./.github/actions/release-checkout
+        with:
+          version: ${{ needs.version.outputs.version }}
+
+      - name: Push version commit and tag
+        run: git push --atomic origin "$(git rev-parse "$VERSION^{commit}"):refs/heads/main" "refs/tags/$VERSION"
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: '{linux,notes}'
+          path: ${{ runner.temp }}/dist
+          merge-multiple: true
+
+      - name: GitHub release
+        working-directory: ${{ runner.temp }}/dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mv release-notes.md ..
+          sha256sum -- * > SHA256SUMS
+          gh release create "$VERSION" -R "$GITHUB_REPOSITORY" --title "$VERSION" --notes-file ../release-notes.md -- *

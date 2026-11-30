@@ -1,0 +1,16 @@
+[package]
+name = "pmkill"
+version = "0.1.0"
+edition = "2024"
+description = "Mostra quem está usando RAM e swap, agrupado por aplicação, e encerra vários de uma vez"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+jiff = "0.2"
+libc = "0.2"
+ratatui = "0.29"
+
+[profile.release]
+strip = true
+lto = true
